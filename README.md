@@ -83,6 +83,35 @@ Interception state is thread-local: `arm()` and the launch it applies to must ru
 
 - `examples/pd_demo.cu` co-locates a persistent "prefill" kernel and periodic "decode" kernels on one GPU. It compares static partitions with runtime re-allocation (synthetic spin kernels).
 - `python/examples/test_triton_gemm.py` migrates a persistent Triton GEMM. Its `migrate` mode with `SMSHIFT_TEST_NO_CB_COPY=1` is the control showing why kernel parameters are copied.
+- `python/examples/test_llama8b_pd.py` runs an end-to-end 32-layer Llama-3-8B Prefill+Decode co-location benchmark on closed-source PyTorch cuBLASLt (`nvjet`) GEMMs.
+
+## Closed-source cuBLASLt (`nvjet`) GEMMs
+
+For closed-source Hopper cuBLASLt persistent Cluster GEMMs (`nvjet`, where kernel source cannot be edited), `smshift` provides an `LD_PRELOAD` SASS patcher (`src/nvjet_yield.c` -> `build/libsmshift_nvjet_preload.so`) paired with a Cluster sibling grower (`src/nvjet_grow.cu` -> `build/libsmshift_nvjet.so`), C header (`include/smshift_nvjet.h`), and Python controller (`python/smshift_nvjet.py`).
+
+```sh
+make nvjet                                       # build nvjet preload + grow libraries & cluster test
+make check-nvjet PYTHON=/path/to/python          # cluster test + Python self-test + 6 reject tests + masked grow
+```
+
+```python
+from smshift_nvjet import NvjetElastic           # run with LD_PRELOAD=build/libsmshift_nvjet_preload.so
+
+elastic = NvjetElastic(auto_warmup_nvjet=True)
+with elastic.thread_mask(0, 66), torch.cuda.stream(s_bg):
+    out = F.linear(x, w)
+qmd = elastic.last_qmd_va()
+res = elastic.grow(s_side, qmd, 66, 132)         # live-grow onto SMs [66, 132)
+elastic.shrink(66, 132, qmd_va=qmd)              # live-shrink SMs [66, 132) for this launch
+elastic.unshrink(66, 132)
+elastic.wait_siblings()
+elastic.assert_healthy()
+```
+
+Notes for `nvjet` mode:
+- Set `NVJET_QUIET=1` to suppress informational `[nvjet_yield]` / `[nvjet_grow]` stderr logs (`NVJET_GROW_DISABLE=1` patches shrink only; `NVJET_YIELD_DISABLE=1` disables patching).
+- Launches that may be live-grown must keep SM 0's TPC enabled and must not revoke SM 0 while siblings are in flight (SM 0 is the sole completion waiter; `nvjet_grow_spawn` enforces this and refuses safely with `rc=0`).
+- Safety guards include per-kernel `PROGRAM_ADDRESS` binding, 64-slot segregated QMD snapshots, device-side `started_qmd` proof (`0xBAD9`), HBM3 `sib_cb` with `CB0[0xc0]` TMA descriptor relocation, 50 ms GPU wait timeout, and clean `k_empty_sib` noop fallback.
 
 ## Limitations
 
