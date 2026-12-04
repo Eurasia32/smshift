@@ -1,9 +1,10 @@
 // test_smshift.cu - Tests for the smshift library (blockIdx-claim kernels).
 // Build: make test  (see Makefile)
 //
-//   test_smshift fence   grow 8 -> 32 SMs, then grow/shrink/grow; the stream must
-//                       not complete before all work is done.
-//   test_smshift churn   grow 8 -> 32 SMs, then 4000 launches with other
+//   test_smshift fence   move from 8 SMs to 32 other SMs, back to the 8, and to
+//                       the 32 again; the stream must not complete before all
+//                       work is done.
+//   test_smshift churn   move from 8 SMs to 32 other SMs, then 4000 launches with other
 //                       parameters on the same stream while the sibling still
 //                       runs. Every CTA checks its parameters. Run once more
 //                       with SMSHIFT_TEST_NO_CB_COPY=1 as a sensitivity control

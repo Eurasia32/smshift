@@ -54,6 +54,7 @@ class Kernel(ctypes.Structure):
 
 _lib.smshift_init.argtypes = [ctypes.c_bool]
 _lib.smshift_arm.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+_lib.smshift_arm.restype = ctypes.c_int
 _lib.smshift_last_va.restype = ctypes.c_uint64
 _lib.smshift_spawn.argtypes = [ctypes.c_void_p, ctypes.POINTER(Kernel), ctypes.POINTER(SpawnArgs)]
 _lib.smshift_set_allowed.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
@@ -75,8 +76,12 @@ def init(sibling=True):
     _check(_lib.smshift_init(sibling), "smshift_init")
 
 
+def cleanup():
+    _lib.smshift_cleanup()
+
+
 def arm(tpcs):
-    _lib.smshift_arm(_ints(tpcs), len(tpcs))
+    _check(_lib.smshift_arm(_ints(tpcs), len(tpcs)), "smshift_arm")
 
 
 def arm_all():
@@ -97,7 +102,7 @@ def kernel_handle():
 
 def probe_sms(tpcs):
     out = (ctypes.c_uint * 8)()
-    _lib.smshift_probe_sms(_ints(tpcs), len(tpcs), out)
+    _check(_lib.smshift_probe_sms(_ints(tpcs), len(tpcs), out), "smshift_probe_sms")
     return list(out)
 
 

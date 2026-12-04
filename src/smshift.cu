@@ -69,9 +69,15 @@ static void set_bits(uint32_t* t, int lo, int width, uint32_t v) {
   }
 }
 
-static void tpc_disable_mask(const int* tpcs, int n, unsigned m[4]) {
+// False (m untouched) for an empty set (the grid would never be scheduled) or
+// a TPC index outside [0, 128).
+static bool tpc_disable_mask(const int* tpcs, int n, unsigned m[4]) {
+  if (n <= 0 || !tpcs) return false;
+  for (int i = 0; i < n; i++)
+    if (tpcs[i] < 0 || tpcs[i] >= 128) return false;
   for (int i = 0; i < 4; i++) m[i] = ~0u;
   for (int i = 0; i < n; i++) m[tpcs[i] / 32] &= ~(1u << (tpcs[i] % 32));
+  return true;
 }
 
 static void qmd_callback(void*, int, int cbid, const void* in_params) {
@@ -170,6 +176,9 @@ __global__ static void k_spawn(unsigned* src, unsigned* tmpl, unsigned* tmpl_cb,
     if (grid_width) sib[kWordGridX] = grid_width;
     q = sib;
   }
+  // A resume position at or past GRID_WIDTH is rejected by the scheduler (Xid 13 SKEDCHECK24).
+  // Nothing is left then; resuming at the last block is harmless because work is claimed.
+  if (q[kWordGridX] && p >= q[kWordGridX]) p = q[kWordGridX] - 1;
   q[kWordMask + 0] = mask.x, q[kWordMask + 1] = mask.y, q[kWordMask + 2] = mask.z, q[kWordMask + 3] = mask.w;
   q[kWordResumeX] = p;
   q[kWordResumeYZ] = 0;
@@ -195,7 +204,7 @@ __global__ static void k_fence(const unsigned* v, unsigned target) {
 // Device-memory reservation hints are not honored under UVA in practice; host
 // memory mapped at a fixed low address works (device VA == host VA) and the
 // scheduler reads QMDs from it.
-static int alloc_low_va_buffer() {
+static int alloc_low_va_buffer(int dev) {
   const unsigned long long hints[] = {0x210000000ull, 0x400000000ull, 0x3000000000ull};
   for (unsigned long long hint : hints) {
     CUdeviceptr va = 0;
@@ -207,13 +216,20 @@ static int alloc_low_va_buffer() {
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = 0;
+    prop.location.id = dev;
     CUmemGenericAllocationHandle h;
     CUmemAccessDesc acc = {};
     acc.location = prop.location;
     acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (cuMemCreate(&h, kBufBytes, &prop, 0) || cuMemMap(va, kBufBytes, 0, h, 0) ||
-        cuMemSetAccess(va, kBufBytes, &acc, 1) || cuMemsetD8(va, 0, kBufBytes)) {
+    if (cuMemCreate(&h, kBufBytes, &prop, 0) != CUDA_SUCCESS) {
+      cuMemAddressFree(va, kBufBytes);
+      continue;
+    }
+    const bool mapped = cuMemMap(va, kBufBytes, 0, h, 0) == CUDA_SUCCESS;
+    // The mapping keeps the allocation alive; the handle itself is not needed afterwards.
+    cuMemRelease(h);
+    if (!mapped || cuMemSetAccess(va, kBufBytes, &acc, 1) || cuMemsetD8(va, 0, kBufBytes)) {
+      if (mapped) cuMemUnmap(va, kBufBytes);
       cuMemAddressFree(va, kBufBytes);
       continue;
     }
@@ -226,8 +242,12 @@ static int alloc_low_va_buffer() {
     if (p == MAP_FAILED) continue;
     memset(p, 0, kBufBytes);
     CUdeviceptr dp = 0;
-    if (cuMemHostRegister(p, kBufBytes, CU_MEMHOSTREGISTER_DEVICEMAP) || cuMemHostGetDevicePointer(&dp, p, 0) ||
-        dp >> 40) {
+    if (cuMemHostRegister(p, kBufBytes, CU_MEMHOSTREGISTER_DEVICEMAP) != CUDA_SUCCESS) {
+      munmap(p, kBufBytes);
+      continue;
+    }
+    if (cuMemHostGetDevicePointer(&dp, p, 0) || dp >> 40) {
+      cuMemHostUnregister(p);
       munmap(p, kBufBytes);
       continue;
     }
@@ -240,37 +260,58 @@ static int alloc_low_va_buffer() {
 
 // ---- Public API ----
 
+static bool s_inited = false;
+static bool s_subscribed = false;  // the driver callback stays installed for the process
+static int s_dev = -1;
+
+static int init_fail(int rc) {
+  smshift_cleanup();
+  return rc;
+}
+
 int smshift_init(bool sibling) {
   int dev = 0, major = 0;
   if (cudaGetDevice(&dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
     return SMSHIFT_ERR_CUDA;
+  if (s_inited) return sibling == s_sibling && dev == s_dev ? SMSHIFT_OK : SMSHIFT_ERR_ARG;
   if (major != 9) return SMSHIFT_ERR_UNSUPPORTED;
-  if (cudaMalloc(&s_scratch, 4096) != cudaSuccess) return SMSHIFT_ERR_CUDA;
-  if (cudaMalloc(&s_sink, 16384 * 4) != cudaSuccess) return SMSHIFT_ERR_CUDA;
-  if (cudaStreamCreateWithFlags(&s_probe_stream, cudaStreamNonBlocking) != cudaSuccess) return SMSHIFT_ERR_CUDA;
+  if (s_qbuf && dev != s_dev) return SMSHIFT_ERR_ARG;  // the low-VA buffer stays on its device
+  if (cudaMalloc(&s_scratch, 4096) != cudaSuccess) return init_fail(SMSHIFT_ERR_CUDA);
+  if (cudaMalloc(&s_sink, 16384 * 4) != cudaSuccess) return init_fail(SMSHIFT_ERR_CUDA);
+  if (cudaStreamCreateWithFlags(&s_probe_stream, cudaStreamNonBlocking) != cudaSuccess)
+    return init_fail(SMSHIFT_ERR_CUDA);
   k_nop<<<1, 1>>>(s_scratch);
-  if (cudaDeviceSynchronize() != cudaSuccess) return SMSHIFT_ERR_CUDA;
+  if (cudaDeviceSynchronize() != cudaSuccess) return init_fail(SMSHIFT_ERR_CUDA);
 
-  uintptr_t* tbl = nullptr;
-  if (cuGetExportTable((const void**)&tbl, &kCallbackFuncsId) != CUDA_SUCCESS || !tbl) return SMSHIFT_ERR_UNSUPPORTED;
-  auto subscribe = (int (*)(uint32_t*, void (*)(void*, int, int, const void*), void*))tbl[3];
-  auto enable = (int (*)(uint32_t, uint32_t, int, int))tbl[6];
-  uint32_t h = 0;
-  if (subscribe(&h, qmd_callback, nullptr) || enable(1, h, kQmdDomain, kPreUpload) ||
-      enable(1, h, kQmdDomain, kPostUpload))
-    return SMSHIFT_ERR_UNSUPPORTED;
+  if (!s_subscribed) {
+    uintptr_t* tbl = nullptr;
+    if (cuGetExportTable((const void**)&tbl, &kCallbackFuncsId) != CUDA_SUCCESS || !tbl)
+      return init_fail(SMSHIFT_ERR_UNSUPPORTED);
+    auto subscribe = (int (*)(uint32_t*, void (*)(void*, int, int, const void*), void*))tbl[3];
+    auto enable = (int (*)(uint32_t, uint32_t, int, int))tbl[6];
+    uint32_t h = 0;
+    if (subscribe(&h, qmd_callback, nullptr) || enable(1, h, kQmdDomain, kPreUpload) ||
+        enable(1, h, kQmdDomain, kPostUpload))
+      return init_fail(SMSHIFT_ERR_UNSUPPORTED);
+    s_subscribed = true;
+  }
 
   s_cb_copy = getenv("SMSHIFT_TEST_NO_CB_COPY") == nullptr;
+  if (sibling && !s_qbuf && alloc_low_va_buffer(dev)) return init_fail(SMSHIFT_ERR_NO_LOW_VA);
   s_sibling = sibling;
-  if (sibling && alloc_low_va_buffer()) return SMSHIFT_ERR_NO_LOW_VA;
+  s_dev = dev;
+  s_inited = true;
   return SMSHIFT_OK;
 }
 
-void smshift_arm(const int* tpcs, int n) {
+int smshift_arm(const int* tpcs, int n) {
+  unsigned m[4];
+  if (!tpc_disable_mask(tpcs, n, m)) return SMSHIFT_ERR_ARG;
   t_edit = Edit();
   t_edit.active = true;
-  tpc_disable_mask(tpcs, n, t_edit.mask);
+  for (int i = 0; i < 4; i++) t_edit.mask[i] = m[i];
+  return SMSHIFT_OK;
 }
 
 void smshift_arm_all(void) {
@@ -282,8 +323,7 @@ uint64_t smshift_last_va(void) { return t_last_va; }
 
 int smshift_launch(cudaStream_t stream, const void* func, dim3 grid, dim3 block, size_t shmem, void** args,
                   const int* tpcs, int n, smshift_kernel* out) {
-  if (n <= 0 || !tpcs) return SMSHIFT_ERR_ARG;
-  smshift_arm(tpcs, n);
+  if (n <= 0 || !tpcs || smshift_arm(tpcs, n) != SMSHIFT_OK) return SMSHIFT_ERR_ARG;
   t_last_va = 0;
   cudaError_t e = cudaLaunchKernel(func, grid, block, args, shmem, stream);
   if (out) {
@@ -300,7 +340,7 @@ int smshift_spawn(cudaStream_t side, smshift_kernel* k, const smshift_spawn_args
     return SMSHIFT_ERR_ARG;
   if (s_bad_qmd_version) return SMSHIFT_ERR_QMD_VERSION;
   unsigned m[4];
-  tpc_disable_mask(a->tpcs, a->n, m);
+  if (!tpc_disable_mask(a->tpcs, a->n, m)) return SMSHIFT_ERR_ARG;
   const unsigned zero[8] = {0};
   const unsigned* al = a->allowed_bits ? a->allowed_bits : zero;
 
@@ -341,33 +381,50 @@ int smshift_fence(cudaStream_t stream, const unsigned* d_value, unsigned target)
   return cudaGetLastError() == cudaSuccess ? SMSHIFT_OK : SMSHIFT_ERR_CUDA;
 }
 
-void smshift_probe_sms(const int* tpcs, int n, unsigned out[8]) {
+int smshift_probe_sms(const int* tpcs, int n, unsigned out[8]) {
+  if (!s_inited || !out) return SMSHIFT_ERR_ARG;
+  for (int i = 0; i < 8; i++) out[i] = 0;
   cudaMemsetAsync(s_scratch, 0, 32, s_probe_stream);
-  smshift_arm(tpcs, n);
+  if (smshift_arm(tpcs, n) != SMSHIFT_OK) return SMSHIFT_ERR_ARG;
   k_mark_sms<<<2048, 128, 0, s_probe_stream>>>(s_scratch, 2000, s_sink);
   cudaMemcpyAsync(out, s_scratch, 32, cudaMemcpyDeviceToHost, s_probe_stream);
-  cudaStreamSynchronize(s_probe_stream);
+  return cudaStreamSynchronize(s_probe_stream) == cudaSuccess ? SMSHIFT_OK : SMSHIFT_ERR_CUDA;
+}
+
+static int probe_all_tpcs(unsigned out[8]) {
+  int all[128];
+  for (int i = 0; i < 128; i++) all[i] = i;
+  return smshift_probe_sms(all, 128, out);
+}
+
+// SMs behind `bit`, given the SMs reachable with every bit enabled.
+static int tpc_sms_from(int bit, const unsigned with_bit[8], unsigned out[8]) {
+  int rest[127], nr = 0;
+  for (int i = 0; i < 128; i++)
+    if (i != bit) rest[nr++] = i;
+  unsigned without_bit[8];
+  const int rc = smshift_probe_sms(rest, nr, without_bit);
+  if (rc != SMSHIFT_OK) return rc;
+  for (int i = 0; i < 8; i++) out[i] = with_bit[i] & ~without_bit[i];
+  return SMSHIFT_OK;
 }
 
 int smshift_tpc_sms(int bit, unsigned out[8]) {
-  if (bit < 0 || bit >= 128) return SMSHIFT_ERR_ARG;
-  int all[128], rest[127], nr = 0;
-  for (int i = 0; i < 128; i++) {
-    all[i] = i;
-    if (i != bit) rest[nr++] = i;
-  }
-  unsigned with_bit[8], without_bit[8];
-  smshift_probe_sms(all, 128, with_bit);
-  smshift_probe_sms(rest, nr, without_bit);
-  for (int i = 0; i < 8; i++) out[i] = with_bit[i] & ~without_bit[i];
-  return cudaGetLastError() == cudaSuccess ? SMSHIFT_OK : SMSHIFT_ERR_CUDA;
+  if (bit < 0 || bit >= 128 || !out) return SMSHIFT_ERR_ARG;
+  unsigned with_bit[8];
+  const int rc = probe_all_tpcs(with_bit);
+  return rc != SMSHIFT_OK ? rc : tpc_sms_from(bit, with_bit, out);
 }
 
 int smshift_valid_tpcs(int* bits, int max) {
+  if (!bits || max < 0) return SMSHIFT_ERR_ARG;
+  unsigned with_bit[8];
+  const int rc = probe_all_tpcs(with_bit);
+  if (rc != SMSHIFT_OK) return rc;
   int n = 0;
   for (int b = 0; b < 128 && n < max; b++) {
     unsigned sms[8];
-    if (smshift_tpc_sms(b, sms) != SMSHIFT_OK) return SMSHIFT_ERR_CUDA;
+    if (tpc_sms_from(b, with_bit, sms) != SMSHIFT_OK) return SMSHIFT_ERR_CUDA;
     bool any = false;
     for (int i = 0; i < 8; i++) any |= sms[i] != 0;
     if (any) bits[n++] = b;
@@ -380,6 +437,8 @@ void smshift_cleanup(void) {
   if (s_sink) cudaFree(s_sink), s_sink = nullptr;
   if (s_probe_stream) cudaStreamDestroy(s_probe_stream), s_probe_stream = nullptr;
   // The low-VA buffer lives for the process: siblings may still be cached by
-  // the scheduler, and unmapping it under them is not safe.
+  // the scheduler, and unmapping it under them is not safe. A later
+  // smshift_init reuses it. The driver callback also stays installed.
   s_sibling = false;
+  s_inited = false;
 }
