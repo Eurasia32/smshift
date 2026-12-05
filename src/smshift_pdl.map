@@ -1,0 +1,34 @@
+SMSHIFT_PDL_1.0 {
+  global:
+    smshift_pdl_*;
+};
+
+GLIBC_2.2.5 {
+  global:
+    dlsym;
+};
+
+GLIBC_2.34 {
+  global:
+    dlsym;
+};
+
+libcublasLt.so.13 {
+  global:
+    cublasLtMatmul;
+};
+
+libcublasLt.so.12 {
+  global:
+    cublasLtMatmul;
+};
+
+libcublas.so.13 {
+  global:
+    cublasGemmEx;
+};
+
+libcublas.so.12 {
+  global:
+    cublasGemmEx;
+};

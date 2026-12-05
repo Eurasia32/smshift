@@ -113,6 +113,20 @@ Notes for `nvjet` mode:
 - Launches that may be live-grown must keep SM 0's TPC enabled and must not revoke SM 0 while siblings are in flight (SM 0 is the sole completion waiter; `nvjet_grow_spawn` enforces this and refuses safely with `rc=0`).
 - Safety guards include per-kernel `PROGRAM_ADDRESS` binding, 64-slot segregated QMD snapshots, device-side `started_qmd` proof (`0xBAD9`), HBM3 `sib_cb` with `CB0[0xc0]` TMA descriptor relocation, 50 ms GPU wait timeout, and clean `k_empty_sib` noop fallback.
 
+## Hopper PDL QMD Co-Residency & Anti-Pileup (`pdl`)
+
+For Hopper Programmatic Dependent Launch (PDL) chains (including closed-source `cuBLASLt nvjet` producers followed by lightweight consumers such as FlashInfer `silu_and_mul`), `smshift` provides `build/libsmshift_pdl.so` (`include/smshift_pdl.h`, `src/smshift_pdl.{c,map}`, `python/smshift_pdl.py`, `tests/test_pdl_coexist.py`):
+
+- **Latch-exact QMD co-residency & anti-pileup**: matches predecessors via full 32-bit `ARRIVE_AT_LATCH_ID` (`w46`) -> `WAIT_ON_LATCH_ID` (`w47`) under a mutex, computes cluster-aware grid size (`gx * gy * gz * cga_w * cga_h * cga_d`) against queried GPU SM count, aligns consumer SM config (`w19`), and sets consumer shared memory `> C/2` (`<= C`) to prevent Hopper GigaThread CTA pile-up.
+- **CUDA Graph reverse-order upload support**: binds consumer 57-bit `PROGRAM_ADDRESS` to its predecessor footprint during forward warmup so Replay-1 reverse topological QMD uploads are patched cleanly with zero misses.
+- **Closed-source `nvjet` `PREEXIT@0x40` injection**: verifies the full 128-bit `NOP` instruction (opcode + control bits) before patching and tracks injected/mismatch counts.
+- **Dry-run QMD profiler & versioned cuBLAS/cuBLASLt tracer**: exposes `profile_qmds()` (real QMD V04_00 `tgt_cfg`, `sm_cfg_bytes`, regs, threads, cluster size) and `trace_gemms()` (intercepts versioned `cublasGemmEx` / `cublasLtMatmul` across CUDA 12/13).
+
+```sh
+make pdl                                         # build build/libsmshift_pdl.so
+make check-pdl PYTHON=/path/to/python            # multi-stream, CUDA Graph, QMD prof & cuBLAS trace tests
+```
+
 ## Limitations
 
 - Shrinking takes effect at the kernel's next check, e.g. after the current work item.
