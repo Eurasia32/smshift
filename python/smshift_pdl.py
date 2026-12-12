@@ -28,6 +28,7 @@ class _StatsStruct(ctypes.Structure):
         ("injected_nvjet", ctypes.c_uint32),
         ("mismatch_nvjet", ctypes.c_uint32),
         ("num_sms", ctypes.c_int32),
+        ("stale_latch_rejected", ctypes.c_uint32),
     ]
 
 
@@ -45,6 +46,8 @@ class _QmdInfoStruct(ctypes.Structure):
         ("w46", ctypes.c_uint32),
         ("w47", ctypes.c_uint32),
         ("is_heavy", ctypes.c_int32),
+        ("min_cfg", ctypes.c_uint32),
+        ("max_cfg", ctypes.c_uint32),
     ]
 
 
@@ -76,6 +79,7 @@ class PdlStats:
     injected_nvjet: int
     mismatch_nvjet: int
     num_sms: int
+    stale_latch_rejected: int
 
 
 @dataclass
@@ -92,6 +96,8 @@ class QmdProfile:
     w46: int
     w47: int
     is_heavy: bool
+    min_cfg: int = 0
+    max_cfg: int = 0
 
 
 @dataclass
@@ -172,6 +178,7 @@ class SmshiftPdl:
             injected_nvjet=int(s.injected_nvjet),
             mismatch_nvjet=int(s.mismatch_nvjet),
             num_sms=int(s.num_sms),
+            stale_latch_rejected=int(s.stale_latch_rejected),
         )
 
     def reset_stats(self) -> None:
@@ -207,6 +214,8 @@ class SmshiftPdl:
                     w46=int(info.w46),
                     w47=int(info.w47),
                     is_heavy=bool(info.is_heavy),
+                    min_cfg=int(info.min_cfg),
+                    max_cfg=int(info.max_cfg),
                 ))
         return out
 

@@ -84,6 +84,12 @@ static inline int is_quiet(void) {
 // ---- Runtime state & mutex-protected tables ----
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_qmd_mode = SMSHIFT_PDL_MODE_OFF;
+// Per-thread TPC partition (smshift_pdl_set_thread_tpcs): every QMD uploaded from the thread (eager
+// launches and CUDA graph uploads) gets TPC_DISABLE_MASK (words 76..79) with the valid bit (word 0 bit 31).
+// Grids without a valid mask are dispatched in FIFO order behind masked grids, so co-located work should
+// be partitioned on every launching thread.
+static __thread int t_tpc_on = 0;
+static __thread uint32_t t_tpc_dis[4];
 static volatile int g_qmd_dump = 0;
 static volatile int g_rev_backpatch = 0;
 static volatile uint32_t g_force_cfg = 0;
@@ -95,6 +101,7 @@ static uint32_t g_graph_prog_patched = 0;
 static uint32_t g_graph_rev_backpatched = 0;
 static uint32_t g_skipped_inconsistent = 0;
 static uint32_t g_latch_misses = 0;
+static uint32_t g_stale_latch_rejected = 0;
 static volatile uint32_t g_injected_nvjet = 0;
 static volatile uint32_t g_mismatch_nvjet = 0;
 
@@ -111,6 +118,7 @@ typedef struct {
   uint32_t cluster_sz;
   uint64_t seq;
   int is_heavy;
+  int from_graph;   // recorded from a CUDA graph upload (else an eager launch)
 } LatchEntry;
 
 static LatchEntry g_latch_tbl[LATCH_CAP];
@@ -142,6 +150,7 @@ typedef struct {
   uint64_t total_ctas;
   int mode_at_miss;
   uint64_t seq;
+  uint64_t launch_id;  // callback word 5 of the consumer (capture-time id for graph nodes)
 } PendingCons;
 
 static PendingCons g_pending[PENDING_CAP];
@@ -192,8 +201,41 @@ static uint32_t decode_sm_config_bytes(uint32_t cfg) {
   }
 }
 
+// ---- Source of a QMD callback: eager launch vs CUDA graph upload ----
+// A latch ID (ARRIVE/WAIT_ON_LATCH) is a reusable slot. During a graph upload, QMDs arrive mostly in
+// reverse topological order (the consumer before its producer), so a consumer's latch lookup can hit a
+// stale record left by an earlier graph (e.g. a freed exec whose slot was reused) or by an eager launch.
+// Rules (each errs towards not patching, never towards patching with a wrong predecessor):
+//   - an eager consumer only accepts a record made by an eager launch;
+//   - a graph consumer never uses the latch table: it uses the prog_addr cache (taught by exact eager
+//     matches, e.g. the warm-up before capture) or waits as a pending consumer for its producer;
+//   - a pending consumer is resolved only by a graph producer captured before it (smaller launch id,
+//     callback word 5) and recorded within PENDING_WINDOW records, so a later graph reusing the latch
+//     slot cannot resolve (or back-patch) a stale pending entry.
+// Source test: word 7 of the callback input points to the launch parameters, which live on the calling
+// thread's stack for eager launches and in graph node memory (heap) for graph uploads (verified on
+// driver 590.48.01: eager launches from several streams and threads, graph launches from two threads,
+// cudaGraphUpload; probe/pdl_ssa/diag_qmd_cbsrc.cu).
+#define PENDING_WINDOW 64
+
+static int on_this_thread_stack(uint64_t p) {
+  static __thread uintptr_t lo = 0, hi = 0;
+  if (!hi) {
+    pthread_attr_t a;
+    void* addr = NULL;
+    size_t sz = 0;
+    if (pthread_getattr_np(pthread_self(), &a) != 0) return -1;
+    pthread_attr_getstack(&a, &addr, &sz);
+    pthread_attr_destroy(&a);
+    lo = (uintptr_t)addr;
+    hi = lo + sz;
+  }
+  return p >= lo && p < hi;
+}
+
 static void record_latch_locked(uint32_t w46, uint32_t smem_raw, uint32_t w19, uint32_t tgt_cfg,
-                                uint32_t regs, uint32_t threads, uint32_t cluster_sz, int is_heavy) {
+                                uint32_t regs, uint32_t threads, uint32_t cluster_sz, int is_heavy,
+                                int from_graph) {
   if (w46 == 0) return;
   int slot = -1;
   uint64_t oldest_seq = ~0ULL;
@@ -218,6 +260,7 @@ static void record_latch_locked(uint32_t w46, uint32_t smem_raw, uint32_t w19, u
   e->cluster_sz = cluster_sz;
   e->seq = ++g_seq;
   e->is_heavy = is_heavy;
+  e->from_graph = from_graph;
 }
 
 static const LatchEntry* lookup_latch_locked(uint32_t w47) {
@@ -266,7 +309,7 @@ static const ProgCacheEntry* lookup_prog_cache_locked(uint64_t cons_prog_addr) {
 
 static void record_pending_locked(uint32_t w47, uint32_t* q_ptr, uint64_t cons_prog_addr,
                                   uint32_t smem_raw, uint32_t regs, uint32_t threads,
-                                  uint64_t total_ctas, int mode) {
+                                  uint64_t total_ctas, int mode, uint64_t launch_id) {
   if (w47 == 0) return;
   int slot = -1;
   uint64_t oldest_seq = ~0ULL;
@@ -291,6 +334,7 @@ static void record_pending_locked(uint32_t w47, uint32_t* q_ptr, uint64_t cons_p
   p->total_ctas = total_ctas;
   p->mode_at_miss = mode;
   p->seq = ++g_seq;
+  p->launch_id = launch_id;
 }
 
 // Apply co-residency + anti-pileup QMD patch to target QMD `q`.
@@ -332,9 +376,18 @@ static void qmd_callback(void* ud, int domain, int cbid, const void* in) {
   const uint64_t* w = (const uint64_t*)in;
   uint32_t* q = (uint32_t*)(uintptr_t)w[4];
   if (!q) return;
+  // Source of this QMD (see on_this_thread_stack). If the input is shorter than expected or the stack
+  // bounds are unavailable, treat it as a graph upload: no latch match is accepted (safe direction).
+  int from_graph = 1;
+  if ((w[0] & 0xFFFFu) >= 0x40u && on_this_thread_stack(w[7]) == 1) from_graph = 0;
+  uint64_t launch_id = w[5];
 
   // Verify QMD V04_00 (major=4, minor=0 at bits 583:576)
   if (get_bits(q, 583, 576) != 0x40) return;
+  if (t_tpc_on && q[32] != 0) {
+    for (int i = 0; i < 4; ++i) q[76 + i] = t_tpc_dis[i];
+    q[0] |= 1u << 31;
+  }
 
   uint32_t wait_latch = get_bits(q, 29, 29);
   uint32_t req_pcas = get_bits(q, 30, 30);
@@ -384,6 +437,8 @@ static void qmd_callback(void* ud, int domain, int cbid, const void* in) {
       set_bits(q, 619, 614, force_cfg);
       set_bits(q, 625, 620, force_cfg);
       tgt_cfg = force_cfg;
+      min_cfg = force_cfg;
+      max_cfg = force_cfg;
       w19_carve = q[19] & 0x7FFFFu;
     }
   }
@@ -405,11 +460,19 @@ static void qmd_callback(void* ud, int domain, int cbid, const void* in) {
     p->w46 = w46;
     p->w47 = w47;
     p->is_heavy = is_heavy;
+    p->min_cfg = min_cfg;
+    p->max_cfg = max_cfg;
   }
 
   // Consumer matching & QMD patching
   if (wait_latch == 1 && total_ctas > 1ULL && total_ctas <= (uint64_t)g_num_sms) {
     const LatchEntry* pred = lookup_latch_locked(w47);
+    // See "Source of a QMD callback": only an eager consumer may use a latch record, and only an
+    // eager one. Anything else may be a stale slot from an earlier graph or launch.
+    if (pred && (from_graph || pred->from_graph)) {
+      g_stale_latch_rejected++;
+      pred = NULL;
+    }
     if (pred) {
       // Exact forward w47 -> w46 match: ALWAYS teach prog_addr cache (even if mode==0 during warmup!)
       record_prog_cache_locked(prog_addr, pred->is_heavy, pred->w19_carve, pred->tgt_cfg);
@@ -436,15 +499,20 @@ static void qmd_callback(void* ud, int domain, int cbid, const void* in) {
       } else {
         // Cold graph miss: record pending reverse consumer; resolved when producer w46 arrives.
         g_latch_misses++;
-        record_pending_locked(w47, q, prog_addr, smem_raw, regs, threads, total_ctas, mode);
+        if (from_graph)
+          record_pending_locked(w47, q, prog_addr, smem_raw, regs, threads, total_ctas, mode, launch_id);
       }
     }
   }
 
   // Check if this producer resolves a pending reverse-order consumer (cold CUDA Graph)
-  if (w46 != 0) {
+  if (w46 != 0 && from_graph) {
     for (int i = 0; i < PENDING_CAP; i++) {
-      if (g_pending[i].valid && g_pending[i].w47 == w46) {
+      if (g_pending[i].valid && g_pending[i].w47 == w46 && g_seq - g_pending[i].seq > PENDING_WINDOW) {
+        g_pending[i].valid = 0;  // too old: its own producer has long passed; drop instead of matching
+        continue;
+      }
+      if (g_pending[i].valid && g_pending[i].w47 == w46 && launch_id < g_pending[i].launch_id) {
         PendingCons pc = g_pending[i];
         g_pending[i].valid = 0;
         // Bind prog_addr cache so subsequent graph instantiations succeed on Path 1
@@ -465,7 +533,7 @@ static void qmd_callback(void* ud, int domain, int cbid, const void* in) {
     }
   }
 
-  record_latch_locked(w46, smem_raw, w19_carve, tgt_cfg, regs, threads, cluster_sz, is_heavy);
+  record_latch_locked(w46, smem_raw, w19_carve, tgt_cfg, regs, threads, cluster_sz, is_heavy, from_graph);
   pthread_mutex_unlock(&g_mu);
 }
 
@@ -501,6 +569,21 @@ __attribute__((visibility("default"))) int smshift_pdl_init(void) {
 }
 
 __attribute__((visibility("default"))) void smshift_pdl_set_mode(int mode) { g_qmd_mode = mode; }
+// bits: TPC_DISABLE_MASK bit indices (0..127) the calling thread's launches may use; n = 0 clears.
+__attribute__((visibility("default"))) int smshift_pdl_set_thread_tpcs(const int* bits, int n) {
+  if (n <= 0 || !bits) {
+    t_tpc_on = 0;
+    return 0;
+  }
+  uint32_t m[4] = {~0u, ~0u, ~0u, ~0u};
+  for (int i = 0; i < n; ++i) {
+    if (bits[i] < 0 || bits[i] >= 128) return -1;
+    m[bits[i] / 32] &= ~(1u << (bits[i] % 32));
+  }
+  memcpy(t_tpc_dis, m, sizeof(m));
+  t_tpc_on = 1;
+  return 0;
+}
 __attribute__((visibility("default"))) void smshift_pdl_set_dump(int n) { g_qmd_dump = n; }
 __attribute__((visibility("default"))) void smshift_pdl_set_rev_backpatch(int enable) {
   g_rev_backpatch = enable ? 1 : 0;
@@ -520,6 +603,7 @@ __attribute__((visibility("default"))) void smshift_pdl_get_stats(smshift_pdl_st
   out->injected_nvjet = g_injected_nvjet;
   out->mismatch_nvjet = g_mismatch_nvjet;
   out->num_sms = g_num_sms;
+  out->stale_latch_rejected = g_stale_latch_rejected;
   pthread_mutex_unlock(&g_mu);
 }
 
@@ -530,6 +614,7 @@ __attribute__((visibility("default"))) void smshift_pdl_reset_stats(void) {
   g_graph_rev_backpatched = 0;
   g_skipped_inconsistent = 0;
   g_latch_misses = 0;
+  g_stale_latch_rejected = 0;
   memset(g_pending, 0, sizeof(g_pending));
   pthread_mutex_unlock(&g_mu);
 }

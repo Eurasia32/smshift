@@ -35,6 +35,7 @@ typedef struct {
   uint32_t injected_nvjet;        // Closed-source nvjet cubins patched with PREEXIT@0x40
   uint32_t mismatch_nvjet;        // nvjet cubins failing 128-bit NOP@0x40 check
   int32_t  num_sms;               // Queried GPU SM count (cuDeviceGetAttribute)
+  uint32_t stale_latch_rejected;  // Latch hits rejected as stale (other source, or another graph upload)
 } smshift_pdl_stats_t;
 
 // Real QMD V04_00 hardware footprint recorded by dry-run profiler (Section 9.2).
@@ -51,6 +52,8 @@ typedef struct {
   uint32_t w46;             // ARRIVE_AT_LATCH_ID
   uint32_t w47;             // WAIT_ON_LATCH_ID
   int32_t  is_heavy;        // 1 if smem >= 96KB or regs*threads > 32768
+  uint32_t min_cfg;         // MIN_SM_CONFIG_SHARED_MEM_SIZE enum (after any forced cfg)
+  uint32_t max_cfg;         // MAX_SM_CONFIG_SHARED_MEM_SIZE enum (after any forced cfg)
 } smshift_pdl_qmd_info_t;
 
 // Captured cuBLASLt Matmul metadata (Stage 4 weight prefetch discovery).
@@ -73,6 +76,9 @@ typedef struct {
 // ---- Core QMD Co-Residency API ----
 int  smshift_pdl_init(void);
 void smshift_pdl_set_mode(int mode);
+// Restrict every launch / graph upload of the calling thread to these TPC_DISABLE_MASK bit indices
+// (0..127); n = 0 clears. Returns 0, or -1 for an index out of range.
+int smshift_pdl_set_thread_tpcs(const int* bits, int n);
 void smshift_pdl_set_dump(int n);
 void smshift_pdl_set_rev_backpatch(int enable);
 void smshift_pdl_set_force_cfg(uint32_t tgt_cfg_enum);

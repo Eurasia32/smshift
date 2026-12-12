@@ -5,6 +5,7 @@
   4. Dry-run QMD resource profiler (nvjet + FlashInfer silu_and_mul)
   5. cuBLASLt Matmul interception (captures exact weight ptr & byte size)
   6. Exactness (diff == 0.0 vs FP32/unpatched reference)
+  7. Stale latch slot after freeing a graph is not applied to a later graph
 
 Run with:
   LD_PRELOAD=/path/to/smshift/build/libsmshift_pdl.so python tests/test_pdl_coexist.py
@@ -134,6 +135,39 @@ def main():
     st4b = pdl.stats()
     print(f"[Test 4b: 2nd Graph after Cold Graph auto-learned prog_cache] stats={st4b}")
     assert st4b.patched_cons == 1 and st4b.graph_prog_patched == 1 and st4b.latch_misses == 0
+
+    # 5. Stale latch slot: a freed graph's producer record must not be applied to a later graph whose
+    #    consumer reuses the latch slot. Graph A: heavy nvjet -> silu_and_mul (PDL); freed. Graph B: a light
+    #    elementwise producer -> rmsnorm (PDL, a different consumer function, so the prog_addr cache
+    #    cannot supply A's footprint). B's consumer must not be patched.
+    pdl.clear_prog_cache()
+    pdl.reset_stats()
+    g_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_a):
+        u_e = torch.mm(x1, w1.t())
+        flashinfer.activation.silu_and_mul(u_e, out=o1, enable_pdl=True)
+    g_a.replay()
+    torch.cuda.synchronize()
+    del g_a
+    import gc
+
+    gc.collect()
+    torch.cuda.synchronize()
+    pdl.reset_stats()
+    h_in = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    nw = torch.ones((K,), device="cuda", dtype=torch.bfloat16)
+    h_out = torch.empty_like(h_in)
+    g_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_b):
+        h_in.add_(0.0)
+        flashinfer.norm.rmsnorm(h_in, nw, 1e-6, out=h_out, enable_pdl=True)
+    g_b.replay()
+    torch.cuda.synchronize()
+    st5 = pdl.stats()
+    print(f"[Test 5: Stale latch slot after freeing a graph] stats={st5}")
+    assert st5.patched_cons == 0, f"consumer behind a light producer was patched from a stale record: {st5}"
+    ref5 = torch.nn.functional.rms_norm(h_in.float(), (K,), nw.float(), 1e-6)
+    assert (h_out.float() - ref5).abs().max().item() < 0.05
 
     print("[ALL smshift_pdl TESTS PASSED]")
 
