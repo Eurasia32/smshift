@@ -8,7 +8,7 @@ Re-allocate the SMs of a **running** CUDA kernel on NVIDIA Hopper, without relau
 
 ## What it does
 
-- **Launch on a TPC set**: `smshift_launch` / `smshift_arm` sets `TPC_DISABLE_MASK` in the launch's QMD.
+- **Launch on a TPC set**: `smshift_launch` / `smshift_arm` sets `TPC_DISABLE_MASK` in the launch's QMD. `smshift_arm_sticky` / `smshift_disarm` apply the mask to every QMD uploaded from the thread in between, e.g. all kernel nodes of a CUDA graph during `cudaGraphUpload`. A grid without a valid mask is dispatched in FIFO order behind masked grids, so work that shares the GPU with a masked grid should get a disjoint mask of its own.
 - **Grow / move at runtime**: `smshift_spawn` makes the hardware dispatch another instance of the same launch, on another TPC set. The new instance starts at a chosen `blockIdx` (`GRID_WIDTH_RESUME`) or with its own grid width. It runs from a private copy of the QMD and of the kernel parameters (CB0), so it stays valid after the original instance completes.
 - **Shrink at runtime**: the kernel checks an allowed-SM bitmap in device memory, so `smshift_set_allowed` alone makes CTAs on revoked SMs exit.
 - **Correct completion**: `smshift_fence` keeps the stream from completing before the work of all instances is done.

@@ -45,6 +45,7 @@ static const CUuuid kCallbackFuncsId = {{0x2c, (char)0x8e, 0x0a, (char)0xd8, 0x0
 // ---- State ----
 struct Edit {
   bool active = false;
+  bool sticky = false;  // smshift_arm_sticky: applies to every upload until smshift_disarm
   unsigned mask[4] = {0, 0, 0, 0};
   bool dep = false;
   uint32_t dep_ptr = 0;
@@ -101,7 +102,7 @@ static void qmd_callback(void*, int, int cbid, const void* in_params) {
     set_bits(t, kBitDepAction1, 3, kActionSchedule);
     set_bits(t, kBitDepEnable1, 1, 1);
   }
-  t_edit = Edit();
+  if (!t_edit.sticky) t_edit = Edit();
 }
 
 // ---- Device side ----
@@ -313,6 +314,14 @@ int smshift_arm(const int* tpcs, int n) {
   for (int i = 0; i < 4; i++) t_edit.mask[i] = m[i];
   return SMSHIFT_OK;
 }
+
+int smshift_arm_sticky(const int* tpcs, int n) {
+  const int rc = smshift_arm(tpcs, n);
+  if (rc == SMSHIFT_OK) t_edit.sticky = true;
+  return rc;
+}
+
+void smshift_disarm(void) { t_edit = Edit(); }
 
 void smshift_arm_all(void) {
   t_edit = Edit();
