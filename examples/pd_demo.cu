@@ -126,8 +126,8 @@ int main(int argc, char** argv) {
   int dev_sms = 0;
   CHECK(cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, 0));
   const TpcSet all = make_set(valid);
-  if (nb < 32 || all.n_sms != dev_sms) {
-    fprintf(stderr, "TPC map covers %d of %d SMs with %d bits; need >= 32 TPCs\n", all.n_sms, dev_sms, nb);
+  if (nb <= 32 || all.n_sms != dev_sms) {
+    fprintf(stderr, "TPC map covers %d of %d SMs with %d bits; need more than 32 TPCs\n", all.n_sms, dev_sms, nb);
     return 1;
   }
   const std::vector<int> dec_small_t(valid.begin(), valid.begin() + 8), dec_large_t(valid.begin(), valid.begin() + 32);
@@ -171,7 +171,6 @@ int main(int argc, char** argv) {
   unsigned launched_ctas = 0;
   int chunks = 0, spawns = 0;
   smshift_kernel pk = {0, -1};
-  const TpcSet* pf_running = nullptr;  // chunk mode: set of the running chunk
   const TpcSet* dec_set = nullptr;     // nullptr = unmasked
   unsigned pf_grid = 0;
 
@@ -195,7 +194,6 @@ int main(int argc, char** argv) {
       exit(1);
     }
     launch_prefill(set, next + chunks++, chunk_items);
-    pf_running = set;
     dec_set = set == &pf_large ? &dec_small : &dec_large;
   };
 

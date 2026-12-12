@@ -1,8 +1,8 @@
 """Correctness of a real persistent GEMM (Triton, TMA + wgmma) under smshift.
 Requires torch and triton (tested with torch 2.9.1, triton 3.5.1).
 
-  test_gemm.py base     full GPU, no migration: result, counters, TFLOPS
-  test_gemm.py migrate  start on 16 SMs, spawn onto 64 more, then revoke the
+  test_triton_gemm.py base     full GPU, no migration: result, counters, TFLOPS
+  test_triton_gemm.py migrate  start on 16 SMs, spawn onto 64 more, then revoke the
                         original 16 so the original instance completes; 4000
                         launches with other parameters then run on the same
                         stream and reuse its CB0. A second spawn (32 more SMs)
@@ -33,8 +33,9 @@ _cuda = ctypes.CDLL("libcuda.so.1")
 
 def ctas_per_sm(compiled):
     n = ctypes.c_int()
+    threads = compiled.metadata.num_warps * 32
     r = _cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(ctypes.byref(n), ctypes.c_void_p(compiled.function),
-                                                         ctypes.c_int(WARPS * 32), ctypes.c_size_t(compiled.metadata.shared))
+                                                         ctypes.c_int(threads), ctypes.c_size_t(compiled.metadata.shared))
     if r != 0:
         raise RuntimeError(f"cuOccupancyMaxActiveBlocksPerMultiprocessor -> {r}")
     return n.value

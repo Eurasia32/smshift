@@ -48,16 +48,26 @@ enum {
 
 // Install the QMD debug callback and allocate internal buffers. In sibling
 // mode also map an 8 MB buffer below 1 TB GPU VA (DEPENDENT_QMD*_POINTER is
-// addr >> 8 in 32 bits). Call once with an active CUDA context.
+// addr >> 8 in 32 bits). Needs an active CUDA context. A repeated call with the
+// same mode and device returns SMSHIFT_OK; a different mode or device returns
+// SMSHIFT_ERR_ARG until smshift_cleanup(). The low-VA buffer and the driver
+// callback stay for the life of the process.
 int smshift_init(bool sibling);
 void smshift_cleanup(void);
 
 // ---- Launch interception ----
 
-// Arm the next kernel launch from this thread to run only on the given TPCs.
+// Arm the next kernel launch from this thread to run only on the given TPCs
+// (TPC_DISABLE_MASK bits, 0..127; SMSHIFT_ERR_ARG otherwise, nothing armed).
 // smshift_arm_all() sets a valid mask with every TPC enabled; launches armed
 // like this are not serialized behind other masked grids.
-void smshift_arm(const int* tpcs, int n);
+int smshift_arm(const int* tpcs, int n);
+// As smshift_arm, but every QMD uploaded from this thread gets the mask until smshift_disarm(), e.g. all
+// kernel nodes of a CUDA graph during cudaGraphUpload (the QMDs of a graph exec are uploaded once). A
+// one-launch edit on the same thread (smshift_arm, smshift_launch, smshift_spawn, smshift_fence, ...)
+// takes precedence for its own launch and leaves the sticky mask in place.
+int smshift_arm_sticky(const int* tpcs, int n);
+void smshift_disarm(void);
 void smshift_arm_all(void);
 
 // GPU VA of the QMD uploaded by this thread's most recent launch.
@@ -79,7 +89,8 @@ typedef struct smshift_spawn_args {
   const int* tpcs;              // hardware TPC set of the new instance
   int n;
   unsigned resume;              // first blockIdx of the new instance, used if d_maxb is NULL
-  const unsigned* d_maxb;       // if set: resume = *d_maxb + 1 - margin (read on the GPU)
+  const unsigned* d_maxb;       // if set: resume = *d_maxb + 1 - margin (read on the GPU).
+                                // Either way it is clamped to GRID_WIDTH - 1.
   unsigned margin;
   const unsigned* allowed_bits; // host, 8 words: written to d_allowed before the spawn; NULL = keep
   unsigned* d_allowed;
@@ -104,14 +115,14 @@ int smshift_fence(cudaStream_t stream, const unsigned* d_value, unsigned target)
 // ---- Utility ----
 
 // SMs reachable from a TPC set, as an 8-word bitmap. Synchronizes internally.
-void smshift_probe_sms(const int* tpcs, int n, unsigned out[8]);
+int smshift_probe_sms(const int* tpcs, int n, unsigned out[8]);
 
 // SMs behind one TPC_DISABLE_MASK bit (0..127); all zero if the bit has no
 // TPC. The bit layout has gaps (on H100 SXM, 66 TPCs sit in bits 0..83).
 int smshift_tpc_sms(int bit, unsigned out[8]);
 
 // Fill `bits` with the mask bits that have SMs, in increasing order. Returns
-// the count (>= 0) or an error code. Runs 256 short probe kernels.
+// the count (>= 0) or an error code. Runs 129 short probe kernels.
 int smshift_valid_tpcs(int* bits, int max);
 
 #ifdef __cplusplus
