@@ -91,8 +91,10 @@ __global__ static void k_nvjet_grow(const unsigned* snap_qmd, const unsigned* em
   const unsigned cga_w = snap_qmd[67] & 0x3Fu;
   const unsigned cga_h = (snap_qmd[67] >> 8) & 0x3Fu;
   const unsigned cga_sz = (cga_w ? cga_w : 1u) * (cga_h ? cga_h : 1u);
-  const unsigned threads_per_cta = snap_qmd[36] & 0xFFFFu;
-  const unsigned warps_per_cta = threads_per_cta / 32u;
+  // CTA_THREAD_DIMENSION0/1/2 (QMD V04_00 bits 1152..1199); every sibling warp decrements active_sib_warps
+  const unsigned td0 = snap_qmd[36] & 0xFFFFu, td1 = snap_qmd[36] >> 16, td2 = snap_qmd[37] & 0xFFFFu;
+  const unsigned threads_per_cta = td0 * (td1 ? td1 : 1u) * (td2 ? td2 : 1u);
+  const unsigned warps_per_cta = (threads_per_cta + 31u) / 32u;
   const unsigned expected_w46 = snap_qmd[46];
   const unsigned expected_gy = snap_qmd[33] & 0xFFFFu;
   const unsigned long long expected_prog =

@@ -45,13 +45,13 @@ static const CUuuid kCallbackFuncsId = {{0x2c, (char)0x8e, 0x0a, (char)0xd8, 0x0
 // ---- State ----
 struct Edit {
   bool active = false;
-  bool sticky = false;  // smshift_arm_sticky: applies to every upload until smshift_disarm
   unsigned mask[4] = {0, 0, 0, 0};
   bool dep = false;
   uint32_t dep_ptr = 0;
 };
 // The QMD callbacks run inside cudaLaunchKernel on the launching thread.
-static thread_local Edit t_edit;
+static thread_local Edit t_edit;    // one launch: cleared by the next upload
+static thread_local Edit t_sticky;  // smshift_arm_sticky: every upload without a one-launch edit, until smshift_disarm
 static thread_local uint64_t t_last_va = 0;
 
 static bool s_sibling = false;
@@ -87,22 +87,22 @@ static void qmd_callback(void*, int, int cbid, const void* in_params) {
     t_last_va = w[5];
     return;
   }
-  if (cbid != kPreUpload || !t_edit.active) return;
+  if (cbid != kPreUpload || !(t_edit.active || t_sticky.active)) return;
+  const Edit e = t_edit.active ? t_edit : t_sticky;  // a one-launch edit (spawn, fence, ...) wins
+  t_edit = Edit();
   uint32_t* t = (uint32_t*)w[4];
   if (((const uint8_t*)t)[kByteQmdVersion] != kQmdV04_00) {
     // Unknown layout: leave the QMD untouched (the launch runs unrestricted).
     s_bad_qmd_version = true;
-    t_edit = Edit();
     return;
   }
-  for (int i = 0; i < 4; i++) t[kWordMask + i] = t_edit.mask[i];
+  for (int i = 0; i < 4; i++) t[kWordMask + i] = e.mask[i];
   set_bits(t, kBitMaskValid, 1, 1);
-  if (t_edit.dep) {
-    set_bits(t, kBitDepPtr1, 32, t_edit.dep_ptr);
+  if (e.dep) {
+    set_bits(t, kBitDepPtr1, 32, e.dep_ptr);
     set_bits(t, kBitDepAction1, 3, kActionSchedule);
     set_bits(t, kBitDepEnable1, 1, 1);
   }
-  if (!t_edit.sticky) t_edit = Edit();
 }
 
 // ---- Device side ----
@@ -316,12 +316,15 @@ int smshift_arm(const int* tpcs, int n) {
 }
 
 int smshift_arm_sticky(const int* tpcs, int n) {
-  const int rc = smshift_arm(tpcs, n);
-  if (rc == SMSHIFT_OK) t_edit.sticky = true;
-  return rc;
+  unsigned m[4];
+  if (!tpc_disable_mask(tpcs, n, m)) return SMSHIFT_ERR_ARG;
+  t_sticky = Edit();
+  t_sticky.active = true;
+  for (int i = 0; i < 4; i++) t_sticky.mask[i] = m[i];
+  return SMSHIFT_OK;
 }
 
-void smshift_disarm(void) { t_edit = Edit(); }
+void smshift_disarm(void) { t_sticky = Edit(); }
 
 void smshift_arm_all(void) {
   t_edit = Edit();

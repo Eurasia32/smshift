@@ -12,8 +12,8 @@
 //      (a) Warmup prog_addr cache: every confirmed forward w47->w46 match binds
 //          consumer 57-bit PROGRAM_ADDRESS -> predecessor footprint for Graph Replay-1
 //          reverse topological uploads.
-//      (b) Optional live reverse back-patch (smshift_pdl_set_rev_backpatch) for cold
-//          graphs when distinct QMD buffers are verified.
+//      (b) A cold graph's consumer uploaded before its producer is not patched at that
+//          upload (its QMD buffer may be reused by then); the cache covers the next one.
 //   5. Full 128-bit verified NOP@0x40 -> PREEXIT injection for closed-source cuBLASLt nvjet.
 //   6. Dry-run QMD profiler API for Section 9.2 real hardware resource queries.
 //   7. Dynamic cublasLtMatmul interposer capturing (A_ptr, B_ptr, shapes, bytes, stream).
@@ -47,6 +47,7 @@ static const CUuuid_t kCallbackFuncsId = {{0x2c, 0x8e, 0x0a, 0xd8, 0x07, 0x10, 0
                                            0x90, 0xdd, 0x54, 0x71, 0x9f, 0xe5, 0xf7, 0x4b}};
 
 static void* (*real_dlsym)(void*, const char*) = NULL;
+static void init_real_dlsym(void);
 typedef int (*fn_lld_t)(void*, const void*, void*, void**, unsigned, void*, void**, unsigned);
 typedef int (*fn_mld_t)(void*, const void*);
 typedef int (*fn_mldx_t)(void*, const void*, unsigned, void*, void**);
@@ -91,7 +92,6 @@ static volatile int g_qmd_mode = SMSHIFT_PDL_MODE_OFF;
 static __thread int t_tpc_on = 0;
 static __thread uint32_t t_tpc_dis[4];
 static volatile int g_qmd_dump = 0;
-static volatile int g_rev_backpatch = 0;
 static volatile uint32_t g_force_cfg = 0;
 static volatile int g_hook_installed = 0;
 static int g_num_sms = 132;
@@ -517,18 +517,8 @@ static void qmd_callback(void* ud, int domain, int cbid, const void* in) {
         g_pending[i].valid = 0;
         // Bind prog_addr cache so subsequent graph instantiations succeed on Path 1
         record_prog_cache_locked(pc.cons_prog_addr, is_heavy, w19_carve, tgt_cfg);
-        if (g_rev_backpatch && is_heavy && pc.q_ptr && pc.q_ptr != q && pc.mode_at_miss > 0) {
-          int rc = apply_qmd_patch(pc.q_ptr, pc.mode_at_miss, pc.smem_raw, pc.regs, pc.threads,
-                                   w19_carve, tgt_cfg);
-          if (rc > 0) {
-            __sync_synchronize();
-            g_patched_cons++;
-            g_graph_rev_backpatched++;
-            if (g_latch_misses > 0) g_latch_misses--;
-          } else if (rc < 0) {
-            g_skipped_inconsistent++;
-          }
-        }
+        // The consumer's QMD was uploaded before this producer: patching it now would write a host buffer the
+        // driver may already reuse for another QMD. The prog_addr cache above patches it on the next upload.
       }
     }
   }
@@ -543,6 +533,8 @@ __attribute__((visibility("default"))) int smshift_pdl_init(void) {
   void* libcuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
   if (!libcuda) libcuda = dlopen("libcuda.so.1", RTLD_NOW);
   if (!libcuda) return -1;
+  init_real_dlsym();  // set only by the dlsym interposer otherwise (a C caller may not have used dlsym yet)
+  if (!real_dlsym) return -1;
   fn_dev_attr_t dev_attr = (fn_dev_attr_t)real_dlsym(libcuda, "cuDeviceGetAttribute");
   if (dev_attr) {
     int nsm = 0;
@@ -586,7 +578,8 @@ __attribute__((visibility("default"))) int smshift_pdl_set_thread_tpcs(const int
 }
 __attribute__((visibility("default"))) void smshift_pdl_set_dump(int n) { g_qmd_dump = n; }
 __attribute__((visibility("default"))) void smshift_pdl_set_rev_backpatch(int enable) {
-  g_rev_backpatch = enable ? 1 : 0;
+  // TODO(rm) no-op since v0.2.0: the live reverse back-patch wrote QMD buffers after their upload (unsafe)
+  (void)enable;
 }
 __attribute__((visibility("default"))) void smshift_pdl_set_force_cfg(uint32_t tgt_cfg_enum) {
   g_force_cfg = tgt_cfg_enum;
@@ -869,6 +862,7 @@ __attribute__((visibility("default"))) int smshift_pdl_gemm_get(int idx, smshift
 
 // ---- Load-time full 128-bit verified PREEXIT@0x40 injection for closed-source nvjet ----
 static void* patch_nvjet_preexit(const void* code) {
+  // TODO(rm) NVJET_PDL_DISABLE: legacy alias of SMSHIFT_PDL_NVJET_DISABLE
   if (!code || getenv("SMSHIFT_PDL_NVJET_DISABLE") || getenv("NVJET_PDL_DISABLE")) return NULL;
   const unsigned char* b = (const unsigned char*)code;
   if (!(b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F')) return NULL;

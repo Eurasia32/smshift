@@ -63,7 +63,9 @@ void smshift_cleanup(void);
 // like this are not serialized behind other masked grids.
 int smshift_arm(const int* tpcs, int n);
 // As smshift_arm, but every QMD uploaded from this thread gets the mask until smshift_disarm(), e.g. all
-// kernel nodes of a CUDA graph during cudaGraphUpload (the QMDs of a graph exec are uploaded once).
+// kernel nodes of a CUDA graph during cudaGraphUpload (the QMDs of a graph exec are uploaded once). A
+// one-launch edit on the same thread (smshift_arm, smshift_launch, smshift_spawn, smshift_fence, ...)
+// takes precedence for its own launch and leaves the sticky mask in place.
 int smshift_arm_sticky(const int* tpcs, int n);
 void smshift_disarm(void);
 void smshift_arm_all(void);

@@ -134,7 +134,9 @@ make check-pdl PYTHON=/path/to/python            # multi-stream, CUDA Graph, QMD
 - Shrinking takes effect at the kernel's next check, e.g. after the current work item.
 - The hardware does not isolate partitions completely. Co-located compute-bound kernels on disjoint SMs still share L2, HBM bandwidth and the power budget.
 - Ring buffers in the library are reused: 2048 sibling QMDs and 64 parameter templates. A launch that lives through more spawns than that is not supported.
-- Only one GPU (device 0 context) has been tested.
+- Only one GPU (device 0 context) has been tested. The `nvjet` control page is registered as portable host memory, so the patched SASS is valid in every context, but multi-GPU use has not been run.
+- `nvjet` grow: the original launch's SM 0 waits for in-flight siblings for at most 50 ms (GPU globaltimer), then exits so the stream cannot hang. If that happens the stream may complete before a sibling has written its tiles; `timeout_flag` records it and `NvjetElastic.wait_siblings()` raises. The sibling QMD / CB0 ring has 256 slots without in-use tracking: at most 256 spawns may be in flight.
+- The `LD_PRELOAD` libraries interpose `dlsym` to see `cuGetProcAddress` lookups. A `dlsym(RTLD_NEXT, ...)` from another preloaded library resolves relative to smshift's library, so combining them with libraries that rely on `RTLD_NEXT` lookups through `dlsym` is not supported.
 
 ## How it works
 

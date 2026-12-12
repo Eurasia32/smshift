@@ -80,7 +80,7 @@ void smshift_pdl_set_mode(int mode);
 // (0..127); n = 0 clears. Returns 0, or -1 for an index out of range.
 int smshift_pdl_set_thread_tpcs(const int* bits, int n);
 void smshift_pdl_set_dump(int n);
-void smshift_pdl_set_rev_backpatch(int enable);
+void smshift_pdl_set_rev_backpatch(int enable);  // TODO(rm) no-op since v0.2.0 (graph_rev_backpatched stays 0)
 void smshift_pdl_set_force_cfg(uint32_t tgt_cfg_enum);
 void smshift_pdl_get_stats(smshift_pdl_stats_t* out);
 void smshift_pdl_reset_stats(void);

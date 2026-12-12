@@ -539,7 +539,9 @@ static void ensure_ctrl_map(void) {
       fn_reg_t reg = (fn_reg_t)real_dlsym(h, "cuMemHostRegister_v2");
       fn_gdp_t gdp = (fn_gdp_t)real_dlsym(h, "cuMemHostGetDevicePointer_v2");
       if (reg && gdp) {
-        int rc = reg(g_ctrl_map, MAP_SZ, 2u /* CU_MEMHOSTREGISTER_DEVICEMAP */);
+        // PORTABLE: mapped in every context (the patched SASS of a cubin loaded later on another device uses
+        // the same address; with UVA the device pointer of mapped host memory is the same in all contexts)
+        int rc = reg(g_ctrl_map, MAP_SZ, 1u /* CU_MEMHOSTREGISTER_PORTABLE */ | 2u /* CU_MEMHOSTREGISTER_DEVICEMAP */);
         uint64_t dp = 0;
         if (rc == 0 && gdp(&dp, g_ctrl_map, 0) == 0 && dp != 0) {
           g_ctrl_dp = dp;
