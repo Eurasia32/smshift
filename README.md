@@ -120,6 +120,8 @@ For Hopper Programmatic Dependent Launch (PDL) chains (including closed-source `
 - **Latch-exact QMD co-residency & anti-pileup**: matches predecessors via full 32-bit `ARRIVE_AT_LATCH_ID` (`w46`) -> `WAIT_ON_LATCH_ID` (`w47`) under a mutex, computes cluster-aware grid size (`gx * gy * gz * cga_w * cga_h * cga_d`) against queried GPU SM count, aligns consumer SM config (`w19`), and sets consumer shared memory `> C/2` (`<= C`) to prevent Hopper GigaThread CTA pile-up.
 - **CUDA Graph reverse-order upload support**: binds consumer 57-bit `PROGRAM_ADDRESS` to its predecessor footprint during forward warmup so Replay-1 reverse topological QMD uploads are patched cleanly with zero misses.
 - **Closed-source `nvjet` `PREEXIT@0x40` injection**: verifies the full 128-bit `NOP` instruction (opcode + control bits) before patching and tracks injected/mismatch counts.
+- **Stale latch records are rejected**: a latch slot reused after its graph was freed (or by another source) is not matched to the old producer; rejections are counted in `stale_latch_rejected`.
+- **Per-thread TPC partition**: `smshift_pdl_set_thread_tpcs(bits, n)` sets `TPC_DISABLE_MASK` on every launch and graph upload of the calling thread (`n = 0` clears), e.g. to give a decode thread and a background thread of one process disjoint TPCs. Both sides should be masked: an unmasked grid is dispatched in FIFO order behind masked ones.
 - **Dry-run QMD profiler & versioned cuBLAS/cuBLASLt tracer**: exposes `profile_qmds()` (real QMD V04_00 `tgt_cfg`, `sm_cfg_bytes`, regs, threads, cluster size) and `trace_gemms()` (intercepts versioned `cublasGemmEx` / `cublasLtMatmul` across CUDA 12/13).
 
 ```sh
